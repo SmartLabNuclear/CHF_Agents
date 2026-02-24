@@ -1,0 +1,93 @@
+"""Command-line entrypoint for the CHF multi-agent pipeline."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+from .supervisor import find_latest_state_file, run_supervisor_sync
+
+
+def _default_project_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build command-line argument parser."""
+    parser = argparse.ArgumentParser(
+        description="Run the supervisor-centric CHF deep-ensemble multi-agent pipeline.",
+    )
+    parser.add_argument(
+        "--project-root",
+        type=Path,
+        default=_default_project_root(),
+        help="Root directory of this CHF project (default: examples/chf_multi_agents).",
+    )
+    parser.add_argument(
+        "--model",
+        default=os.environ.get("CHF_AGENT_MODEL", "gpt-5-mini"),
+        help="Model name for supervisor/coding/tuning agents.",
+    )
+    parser.add_argument(
+        "--max-attempts",
+        type=int,
+        default=5,
+        help="Max repair attempts per execution stage.",
+    )
+    parser.add_argument(
+        "--script-timeout-sec",
+        type=int,
+        default=3600,
+        help="Timeout in seconds for generated script execution.",
+    )
+    parser.add_argument(
+        "--resume-state",
+        type=Path,
+        default=None,
+        help="Path to an existing runs/<timestamp>/state.json to resume.",
+    )
+    parser.add_argument(
+        "--resume-latest",
+        action="store_true",
+        help="Resume from the most recently modified runs/*/state.json.",
+    )
+    return parser
+
+
+def main() -> None:
+    """Run the CHF pipeline and print a concise completion summary."""
+    parser = build_parser()
+    args = parser.parse_args()
+
+    resume_state: Path | None = args.resume_state
+    if args.resume_latest:
+        latest = find_latest_state_file(args.project_root.resolve())
+        if latest is None:
+            raise FileNotFoundError("No existing runs/*/state.json found for --resume-latest")
+        resume_state = latest
+
+    state = run_supervisor_sync(
+        project_root=args.project_root.resolve(),
+        model=str(args.model),
+        max_attempts=int(args.max_attempts),
+        script_timeout_sec=int(args.script_timeout_sec),
+        resume_state_path=resume_state.resolve() if resume_state else None,
+    )
+
+    summary = {
+        "run_id": state.run_id,
+        "run_dir": state.run_dir,
+        "report_path": str(Path(state.run_dir) / "report.json"),
+        "stage_statuses": {
+            name: record.status.value
+            for name, record in state.stage_statuses.items()
+        },
+        "token_usage": state.token_usage.model_dump(),
+    }
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()

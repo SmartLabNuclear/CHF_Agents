@@ -1,0 +1,5 @@
+# Place your pre-processed CSV files in this directory
+# Required files:
+# - train.csv (training data with 'CHF' target column)
+# - val.csv (validation data with 'CHF' target column)
+# - test.csv (test data with 'CHF' target column) 

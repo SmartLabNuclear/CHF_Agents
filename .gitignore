@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+
+runs/*
+!runs/.gitkeep
+
+generated/*
+!generated/.gitkeep
