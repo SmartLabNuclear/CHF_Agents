@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -51,6 +51,29 @@ class ExecutionAgent:
         if self.progress_logger is not None:
             self.progress_logger(message)
 
+    def _should_emit_process_line(
+        self,
+        stage: StageName,
+        stream_name: str,
+        line: str,
+    ) -> bool:
+        cleaned = line.strip()
+        if not cleaned:
+            return False
+        lowered = cleaned.lower()
+
+        if stream_name == "stderr":
+            return True
+
+        if stage == StageName.EXECUTE_TRAIN:
+            keywords = ("epoch", "rmse", "trial", "best", "nll", "loss")
+            return any(keyword in lowered for keyword in keywords)
+        if stage == StageName.EXECUTE_EVAL:
+            keywords = ("rmse", "mae", "mape", "rmspe", "coverage", "saved")
+            return any(keyword in lowered for keyword in keywords)
+
+        return True
+
     def execute(
         self,
         stage: StageName,
@@ -65,6 +88,11 @@ class ExecutionAgent:
         self._emit(
             f"{stage.value}: attempt {attempt} started, executing {script_filename}"
         )
+
+        def _on_process_output(stream_name: Literal["stdout", "stderr"], line: str) -> None:
+            if self._should_emit_process_line(stage, stream_name, line):
+                self._emit(f"{stage.value} [{stream_name}] {line}")
+
         result = run_python_script(
             path=script_path,
             cwd=self.project_root,
@@ -73,6 +101,7 @@ class ExecutionAgent:
             progress_interval_sec=self.heartbeat_interval_sec,
             progress_label=f"{stage.value} attempt {attempt}",
             progress_callback=self.progress_logger,
+            output_callback=_on_process_output,
         )
 
         stdout_log_path = self.logs_dir / f"{stage.value.lower()}_attempt_{attempt}.stdout.log"

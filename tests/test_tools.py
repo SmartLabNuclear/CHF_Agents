@@ -6,11 +6,10 @@ import sys
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-SRC_ROOT = PROJECT_ROOT / "src"
-if str(SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(SRC_ROOT))
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-from chf_multi_agents.tools import PathGuard, PathGuardError, summarize_csv
+from src.tools import PathGuard, PathGuardError, summarize_csv
 
 
 def test_path_guard_blocks_outside_write(tmp_path: Path) -> None:

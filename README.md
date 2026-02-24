@@ -14,10 +14,11 @@ This project orchestrates an end-to-end CHF (Critical Heat Flux) regression work
 5. Repairs failures automatically via a tuning agent retry loop.
 
 All model/training/evaluation logic is generated at runtime; it is not embedded in the orchestrator classes.
+Although the default data paths target CHF datasets, the same framework can be steered via strict human task specs for other tabular regression tasks that use MLP + deep ensemble patterns.
 
 ## Repository Structure
 
-- `src/chf_multi_agents/`: Supervisor orchestration, agent definitions, schemas, deterministic execution agent, and local tools.
+- `src/`: Supervisor orchestration, agent definitions, schemas, deterministic execution agent, and local tools.
 - `scripts/run_pipeline.py`: CLI launcher.
 - `data/`: Input CSVs.
 - `generated/`: Generated scripts per run.
@@ -64,19 +65,45 @@ From `examples/chf_multi_agents`:
 python scripts/run_pipeline.py
 ```
 
+Equivalent module form:
+
+```bash
+python -m src.cli
+```
+
 Or from repository root:
 
 ```bash
 uv run python examples/chf_multi_agents/scripts/run_pipeline.py --project-root examples/chf_multi_agents
 ```
 
-Runtime progress is printed to stdout with lightweight stage updates and a heartbeat every 30 seconds while long train/eval scripts are executing.
+Runtime progress is printed to stdout with lightweight stage updates and a heartbeat every 30 seconds while long train/eval scripts are executing. Training/evaluation script stdout is also streamed live, so you can see model progress logs (for example validation RMSE every 5 epochs when configured).
+
+Human-in-the-loop input uses a strict JSON task specification so behavior stays deterministic and easy to validate.
+`input` and `output` must match CSV header names exactly (case-sensitive).
+Modeling assumptions are fixed by design: regression + MLP + deep ensemble.
 
 Resume options:
 
 ```bash
 python scripts/run_pipeline.py --resume-latest
 python scripts/run_pipeline.py --resume-state runs/<timestamp>/state.json
+```
+
+HITL strict task-spec example:
+
+```bash
+python scripts/run_pipeline.py --task-spec-json '{
+  "input": ["Tube Diameter", "Heated Length", "Pressure", "Mass Flux", "Outlet Quality"],
+  "output": "CHF",
+  "data_already_normalized": true
+}'
+```
+
+Or provide strict task-spec from file:
+
+```bash
+python scripts/run_pipeline.py --task-spec-file ./task_spec.json
 ```
 
 ## What Gets Produced

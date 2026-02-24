@@ -26,6 +26,7 @@ from .agents import (
 from .execution import ExecutionAgent, ExecutionResult
 from .schemas import (
     GeneratedScript,
+    HumanTaskSpec,
     PatchedScript,
     RunState,
     RuntimePaths,
@@ -48,12 +49,14 @@ class SupervisorOrchestrator:
         max_attempts: int = 5,
         script_timeout_sec: int = 3600,
         resume_state_path: Path | None = None,
+        human_task_spec: HumanTaskSpec | None = None,
     ) -> None:
         self.project_root = project_root.resolve()
         self.model = model
         self.max_attempts = max_attempts
         self.script_timeout_sec = script_timeout_sec
         self.resume_state_path = resume_state_path.resolve() if resume_state_path else None
+        self.human_task_spec = human_task_spec
 
         self._event_index = 0
         self._repair_stage: StageName | None = None
@@ -87,6 +90,12 @@ class SupervisorOrchestrator:
             self._emit_progress(
                 f"Initialized run {self._state.run_id} at {self._runtime_paths.run_dir}"
             )
+        if self._state.human_task_spec:
+            self._emit_progress(
+                "HITL columns: "
+                f"input={self._state.human_task_spec.input}, "
+                f"output={self._state.human_task_spec.output}"
+            )
         self._persist_state()
 
     @property
@@ -108,8 +117,40 @@ class SupervisorOrchestrator:
         if self.resume_state_path:
             if not self.resume_state_path.exists():
                 raise FileNotFoundError(f"Resume state does not exist: {self.resume_state_path}")
-            loaded = RunState.model_validate_json(self.resume_state_path.read_text(encoding="utf-8"))
+            loaded_payload = json.loads(self.resume_state_path.read_text(encoding="utf-8"))
+            loaded_payload.pop("human_request", None)
+            loaded_payload.pop("human_instruction_profile", None)
+            loaded_task_spec = loaded_payload.get("human_task_spec")
+            if isinstance(loaded_task_spec, dict):
+                migrated_task_spec: dict[str, Any] = {}
+                if isinstance(loaded_task_spec.get("input"), list):
+                    migrated_task_spec["input"] = loaded_task_spec["input"]
+                elif isinstance(loaded_task_spec.get("feature_names"), list):
+                    migrated_task_spec["input"] = loaded_task_spec["feature_names"]
+                elif isinstance(loaded_payload.get("selected_feature_columns"), list):
+                    migrated_task_spec["input"] = loaded_payload["selected_feature_columns"]
+
+                if isinstance(loaded_task_spec.get("output"), str):
+                    migrated_task_spec["output"] = loaded_task_spec["output"]
+                elif isinstance(loaded_task_spec.get("target_hint"), str):
+                    migrated_task_spec["output"] = loaded_task_spec["target_hint"]
+                elif isinstance(loaded_payload.get("selected_target_column"), str):
+                    migrated_task_spec["output"] = loaded_payload["selected_target_column"]
+
+                if "data_already_normalized" in loaded_task_spec:
+                    migrated_task_spec["data_already_normalized"] = bool(
+                        loaded_task_spec["data_already_normalized"]
+                    )
+
+                if "input" in migrated_task_spec and "output" in migrated_task_spec:
+                    loaded_payload["human_task_spec"] = migrated_task_spec
+                else:
+                    loaded_payload["human_task_spec"] = None
+            loaded = RunState.model_validate(loaded_payload)
             loaded.max_attempts = self.max_attempts
+            if self.human_task_spec is not None:
+                loaded.human_task_spec = self.human_task_spec
+                loaded.notes.append("Applied updated strict human task spec during resume.")
             loaded.touch()
             return loaded
 
@@ -150,6 +191,7 @@ class SupervisorOrchestrator:
             plots_dir=str(run_dir / "plots"),
             checkpoints_dir=str(run_dir / "checkpoints"),
             max_attempts=self.max_attempts,
+            human_task_spec=self.human_task_spec,
         )
         state.touch()
         return state
@@ -165,6 +207,37 @@ class SupervisorOrchestrator:
             return
         raise FileNotFoundError(
             f"Missing required data file {required_path} and fallback {fallback_path}"
+        )
+
+    @staticmethod
+    def _resolve_column_name_exact(
+        requested_column: str,
+        available_columns: list[str],
+    ) -> str:
+        """Resolve one requested column name with exact, case-sensitive matching."""
+        stripped = requested_column.strip()
+        if not stripped:
+            raise ValueError("Requested column name must be non-empty.")
+        if stripped in available_columns:
+            return stripped
+
+        requested_normalized = "".join(ch for ch in stripped.lower() if ch.isalnum())
+        suggested_matches = [
+            column
+            for column in available_columns
+            if "".join(ch for ch in column.lower() if ch.isalnum()) == requested_normalized
+        ]
+
+        suggestion = ""
+        if len(suggested_matches) == 1:
+            suggestion = f" Did you mean '{suggested_matches[0]}'?"
+        elif len(suggested_matches) > 1:
+            suggestion = f" Similar columns: {suggested_matches}."
+
+        raise ValueError(
+            "Column "
+            f"'{requested_column}' was not found with exact case-sensitive matching. "
+            f"Available columns: {available_columns}.{suggestion}"
         )
 
     def _build_runtime_paths(self, state: RunState) -> RuntimePaths:
@@ -300,6 +373,18 @@ class SupervisorOrchestrator:
             "CHF_GENERATED_DIR": self._runtime_paths.generated_dir,
             "CHF_RUN_ID": self._state.run_id,
             "CHF_RANDOM_SEED": "42",
+            "CHF_HUMAN_TASK_SPEC_JSON": (
+                self._state.human_task_spec.model_dump_json()
+                if self._state.human_task_spec
+                else ""
+            ),
+            "CHF_SKIP_FEATURE_SCALING": (
+                "1"
+                if self._state.human_task_spec
+                and self._state.human_task_spec.data_already_normalized
+                else "0"
+            ),
+            "CHF_TRAIN_LOG_INTERVAL_EPOCHS": "5",
         }
 
     async def _query_supervisor(self, preferred_stage: StageName) -> SupervisorDecision:
@@ -343,12 +428,55 @@ class SupervisorOrchestrator:
                 "testing": testing_summary,
             }
 
-            target_column = train_summary.suggested_target_column
-            feature_columns = [
-                column
-                for column in train_summary.numeric_columns
-                if target_column is None or column != target_column
-            ]
+            task_spec = self._state.human_task_spec
+            if task_spec:
+                target_column = self._resolve_column_name_exact(
+                    task_spec.output,
+                    train_summary.columns,
+                )
+                if target_column not in train_summary.numeric_columns:
+                    raise ValueError(
+                        f"Configured output column '{target_column}' must be numeric."
+                    )
+
+                feature_columns = [
+                    self._resolve_column_name_exact(feature_name, train_summary.columns)
+                    for feature_name in task_spec.input
+                ]
+                if target_column in feature_columns:
+                    raise ValueError("Output column must not be listed in input columns.")
+
+                non_numeric_inputs = [
+                    column
+                    for column in feature_columns
+                    if column not in train_summary.numeric_columns
+                ]
+                if non_numeric_inputs:
+                    raise ValueError(
+                        f"Configured input columns must be numeric. Non-numeric={non_numeric_inputs}"
+                    )
+            else:
+                target_column = train_summary.suggested_target_column
+                feature_columns = [
+                    column
+                    for column in train_summary.numeric_columns
+                    if target_column is None or column != target_column
+                ]
+
+            required_columns = [target_column, *feature_columns] if target_column else feature_columns
+            for split_name, split_summary in (
+                ("validation", validation_summary),
+                ("testing", testing_summary),
+            ):
+                missing_columns = [
+                    column
+                    for column in required_columns
+                    if column not in split_summary.columns
+                ]
+                if missing_columns:
+                    raise ValueError(
+                        f"{split_name}.csv is missing required columns from train.csv: {missing_columns}"
+                    )
 
             self._state.selected_target_column = target_column
             self._state.selected_feature_columns = feature_columns
@@ -587,6 +715,11 @@ class SupervisorOrchestrator:
                 },
                 "selected_target_column": self._state.selected_target_column,
                 "selected_feature_columns": self._state.selected_feature_columns,
+                "human_task_spec": (
+                    self._state.human_task_spec.model_dump()
+                    if self._state.human_task_spec
+                    else None
+                ),
                 "token_usage": self._state.token_usage.model_dump(),
                 "total_runtime_sec": time.perf_counter() - self._run_wall_clock_start,
                 "paths": self._runtime_paths.model_dump(),
@@ -665,6 +798,7 @@ async def run_supervisor(
     max_attempts: int,
     script_timeout_sec: int,
     resume_state_path: Path | None,
+    human_task_spec: HumanTaskSpec | None = None,
 ) -> RunState:
     """Convenience wrapper for CLI usage."""
     orchestrator = SupervisorOrchestrator(
@@ -673,6 +807,7 @@ async def run_supervisor(
         max_attempts=max_attempts,
         script_timeout_sec=script_timeout_sec,
         resume_state_path=resume_state_path,
+        human_task_spec=human_task_spec,
     )
     return await orchestrator.run()
 
@@ -683,6 +818,7 @@ def run_supervisor_sync(
     max_attempts: int,
     script_timeout_sec: int,
     resume_state_path: Path | None,
+    human_task_spec: HumanTaskSpec | None = None,
 ) -> RunState:
     """Synchronous wrapper for script entrypoints."""
     return asyncio.run(
@@ -692,5 +828,6 @@ def run_supervisor_sync(
             max_attempts=max_attempts,
             script_timeout_sec=script_timeout_sec,
             resume_state_path=resume_state_path,
+            human_task_spec=human_task_spec,
         )
     )

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
+from json import JSONDecodeError
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 
 def utc_now_iso() -> str:
@@ -62,6 +63,58 @@ class CsvSummary(BaseModel):
     missingness: dict[str, float]
     head: list[dict[str, Any]]
     suggested_target_column: str | None
+
+
+class HumanTaskSpec(BaseModel):
+    """Strict human-in-the-loop task specification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    input: list[str] = Field(min_length=1)
+    output: str = Field(min_length=1)
+    data_already_normalized: bool = False
+
+    @field_validator("input")
+    @classmethod
+    def _validate_input(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen_exact: set[str] = set()
+        for item in value:
+            stripped = item.strip()
+            if not stripped:
+                raise ValueError("input entries must be non-empty strings.")
+            if stripped in seen_exact:
+                raise ValueError("input entries must be unique.")
+            seen_exact.add(stripped)
+            normalized.append(stripped)
+        return normalized
+
+    @field_validator("output")
+    @classmethod
+    def _validate_output(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("output must be a non-empty string.")
+        return stripped
+
+    @model_validator(mode="after")
+    def _validate_distinct_columns(self) -> "HumanTaskSpec":
+        if self.output in set(self.input):
+            raise ValueError("output must not also be listed in input.")
+        return self
+
+
+def parse_human_task_spec_json(raw_json: str | None) -> HumanTaskSpec | None:
+    """Parse strict HITL task specification JSON."""
+    if raw_json is None:
+        return None
+    stripped = raw_json.strip()
+    if not stripped:
+        return None
+    try:
+        return HumanTaskSpec.model_validate_json(stripped)
+    except (ValidationError, JSONDecodeError) as exc:
+        raise ValueError(f"Invalid --task-spec-json payload: {exc}") from exc
 
 
 class GeneratedScript(BaseModel):
@@ -197,6 +250,7 @@ class RunState(BaseModel):
     stage_statuses: dict[str, StageRuntimeRecord] = Field(default_factory=dict)
     scripts: dict[str, ScriptRecord] = Field(default_factory=dict)
     dataset_summaries: dict[str, CsvSummary] = Field(default_factory=dict)
+    human_task_spec: HumanTaskSpec | None = None
     selected_target_column: str | None = None
     selected_feature_columns: list[str] = Field(default_factory=list)
     total_runtime_sec: float = 0.0

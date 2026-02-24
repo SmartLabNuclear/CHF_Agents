@@ -7,11 +7,12 @@ import json
 import os
 from pathlib import Path
 
+from .schemas import HumanTaskSpec, parse_human_task_spec_json
 from .supervisor import find_latest_state_file, run_supervisor_sync
 
 
 def _default_project_root() -> Path:
-    return Path(__file__).resolve().parents[2]
+    return Path(__file__).resolve().parents[1]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -53,6 +54,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Resume from the most recently modified runs/*/state.json.",
     )
+    task_group = parser.add_mutually_exclusive_group()
+    task_group.add_argument(
+        "--task-spec-json",
+        type=str,
+        default=None,
+        help="Strict JSON task specification.",
+    )
+    task_group.add_argument(
+        "--task-spec-file",
+        type=Path,
+        default=None,
+        help="Path to a JSON file with strict task specification.",
+    )
     return parser
 
 
@@ -68,12 +82,18 @@ def main() -> None:
             raise FileNotFoundError("No existing runs/*/state.json found for --resume-latest")
         resume_state = latest
 
+    task_spec_raw: str | None = args.task_spec_json
+    if args.task_spec_file is not None:
+        task_spec_raw = args.task_spec_file.read_text(encoding="utf-8").strip()
+    task_spec: HumanTaskSpec | None = parse_human_task_spec_json(task_spec_raw)
+
     state = run_supervisor_sync(
         project_root=args.project_root.resolve(),
         model=str(args.model),
         max_attempts=int(args.max_attempts),
         script_timeout_sec=int(args.script_timeout_sec),
         resume_state_path=resume_state.resolve() if resume_state else None,
+        human_task_spec=task_spec,
     )
 
     summary = {
@@ -85,6 +105,11 @@ def main() -> None:
             for name, record in state.stage_statuses.items()
         },
         "token_usage": state.token_usage.model_dump(),
+        "human_task_spec": (
+            state.human_task_spec.model_dump()
+            if state.human_task_spec
+            else None
+        ),
     }
     print(json.dumps(summary, indent=2))
 

@@ -74,6 +74,11 @@ def build_supervisor_decision_prompt(
         stage: record.model_dump()
         for stage, record in state.stage_statuses.items()
     }
+    human_task_spec = (
+        json.dumps(state.human_task_spec.model_dump(), indent=2)
+        if state.human_task_spec
+        else "None provided."
+    )
     return (
         "Decide the next action for this workflow.\n\n"
         f"Preferred next stage: {preferred_next_stage.value}\n"
@@ -85,6 +90,7 @@ def build_supervisor_decision_prompt(
         "2) Choose repair with the repair stage when there is an execution failure.\n"
         "3) Choose complete only when all stages are completed.\n"
         "4) Choose abort only for unrecoverable state issues.\n\n"
+        f"Human strict task spec:\n{human_task_spec}\n\n"
         f"Current stage status JSON:\n{json.dumps(statuses, indent=2)}"
     )
 
@@ -95,6 +101,11 @@ def _common_script_header(
     run_id: str,
 ) -> str:
     """Build common generation context with runtime constraints."""
+    human_task_spec = (
+        json.dumps(state.human_task_spec.model_dump(), indent=2)
+        if state.human_task_spec
+        else "None provided."
+    )
     return (
         f"Run ID: {run_id}\n"
         f"Project root: {runtime_paths.project_root}\n"
@@ -112,8 +123,12 @@ def _common_script_header(
         "Runtime environment variables set by the orchestrator:\n"
         "CHF_PROJECT_ROOT, CHF_DATA_DIR, CHF_TRAIN_CSV, CHF_VALIDATION_CSV, CHF_TESTING_CSV, "
         "CHF_RUN_DIR, CHF_LOGS_DIR, CHF_ARTIFACTS_DIR, CHF_PLOTS_DIR, CHF_CHECKPOINTS_DIR, "
-        "CHF_GENERATED_DIR, CHF_RUN_ID, CHF_RANDOM_SEED.\n"
-        "Assume no internet access."
+        "CHF_GENERATED_DIR, CHF_RUN_ID, CHF_RANDOM_SEED, CHF_HUMAN_TASK_SPEC_JSON, "
+        "CHF_TRAIN_LOG_INTERVAL_EPOCHS.\n"
+        "Assume no internet access.\n"
+        f"Human strict task spec:\n{human_task_spec}\n"
+        "The generated scripts must honor these human requirements unless they conflict with "
+        "dataset reality or execution safety."
     )
 
 
@@ -164,6 +179,43 @@ def build_training_generation_prompt(
         f"{run_rel}/checkpoints/member_0.pt",
         f"{run_rel}/predictions_test.csv",
     ]
+    task_spec = state.human_task_spec
+
+    scaling_requirement = (
+        "4) Human instruction says data are already normalized. "
+        "Do not apply additional normalization/standardization to features or target. "
+        "Still write x_scaler.pkl and y_scaler.pkl as identity/no-op transformers "
+        "or metadata wrappers for compatibility."
+        if task_spec and task_spec.data_already_normalized
+        else "4) Standardize features and save x_scaler.pkl. Optionally scale target and save y_scaler.pkl."
+    )
+
+    strict_column_requirement = (
+        "16) If a strict task spec is provided, use its input/output columns as authoritative "
+        "and fail clearly if any are missing or non-numeric."
+    )
+    if task_spec:
+        strict_column_requirement = (
+            f"16) Use these schema-selected columns exactly: "
+            f"target={state.selected_target_column}, features={state.selected_feature_columns}. "
+            "Fail clearly if missing in any split or if inputs are not numeric."
+        )
+
+    progress_logging_requirement = (
+        "17) During each training run, print progress every 5 epochs with at least: "
+        "'epoch', training loss, and validation RMSE. Use flush=True for prints."
+    )
+    numeric_stability_requirement = (
+        "18) Add robust numerical-stability guards: clamp predicted log-variance before exp/NLL "
+        "(for example to [-20, 20]), add eps in variance denominator, and use gradient clipping "
+        "(e.g., torch.nn.utils.clip_grad_norm_).\n"
+        "19) Add non-finite detection and recovery: if loss/predictions/metrics become NaN or Inf, "
+        "do not crash. Mark that trial/member as failed, log a warning, and continue with remaining "
+        "trials/members when possible.\n"
+        "20) Validation RMSE computation must be NaN-safe: check arrays before sklearn metric calls; "
+        "if non-finite values are found, treat val_rmse as +inf for model selection instead of raising.\n"
+        "21) When all trials fail, raise a clear RuntimeError that summarizes failed configs and causes."
+    )
 
     return (
         "Generate a standalone deep-ensemble training script.\n\n"
@@ -176,7 +228,7 @@ def build_training_generation_prompt(
         "2) Auto-detect target column by case-insensitive preference [chf,q_chf,qchf,target,y]; "
         "fallback to last numeric column.\n"
         "3) Use numeric non-target columns as features by default and ignore non-numeric columns.\n"
-        "4) Standardize features and save x_scaler.pkl. Optionally scale target and save y_scaler.pkl.\n"
+        f"{scaling_requirement}\n"
         "5) Import model helpers from generated/<run_id>/model.py.\n"
         "6) Train deep ensemble (default M=5) with different seeds.\n"
         "7) Per-member objective must be Gaussian NLL using predicted mean/log-variance.\n"
@@ -189,7 +241,10 @@ def build_training_generation_prompt(
         "12) Save per-member checkpoints and predictions_test.csv with true/pred columns and uncertainty columns.\n"
         "13) Save training_summary.json containing selected target/features, best hyperparameters, and runtime.\n"
         "14) Keep dependencies to torch, numpy, pandas, sklearn, matplotlib, and stdlib only.\n"
-        "15) Script must run as __main__ with no CLI args required.\n\n"
+        "15) Script must run as __main__ with no CLI args required.\n"
+        f"{strict_column_requirement}\n"
+        f"{progress_logging_requirement}\n\n"
+        f"{numeric_stability_requirement}\n\n"
         f"Dataset schema context JSON:\n{schema_json}\n\n"
         f"Required expected_output_artifacts values:\n{json.dumps(expected_artifacts, indent=2)}"
     )
@@ -249,8 +304,11 @@ def build_tuning_prompt(
         "1) Return a complete corrected Python file in python_script_content.\n"
         "2) Keep the filename unchanged.\n"
         "3) Preserve the intended behavior and artifact contract.\n"
-        "4) Prefer minimal, reliable fixes.\n"
-        "5) Do not return markdown fences.\n\n"
+        "4) Preserve training progress logging (including periodic RMSE prints) when patching train scripts.\n"
+        "5) For train scripts, preserve or add NaN/Inf safety guards (logvar clamp, finite checks, "
+        "NaN-safe RMSE handling, and non-fatal failed-trial handling).\n"
+        "6) Prefer minimal, reliable fixes.\n"
+        "7) Do not return markdown fences.\n\n"
         f"Current script:\n{script_content}\n\n"
         f"Captured stdout:\n{stdout_text}\n\n"
         f"Captured stderr:\n{stderr_text}"

@@ -182,11 +182,13 @@ def run_python_script(
     progress_interval_sec: int | None = None,
     progress_label: str | None = None,
     progress_callback: Callable[[str], None] | None = None,
+    output_callback: Callable[[Literal["stdout", "stderr"], str], None] | None = None,
 ) -> dict[str, Any]:
     """Execute a Python script and return process details."""
     merged_env = os.environ.copy()
     if env:
         merged_env.update(env)
+    merged_env.setdefault("PYTHONUNBUFFERED", "1")
 
     heartbeat_stop = threading.Event()
     heartbeat_thread: threading.Thread | None = None
@@ -205,27 +207,73 @@ def run_python_script(
         heartbeat_thread.start()
 
     try:
-        completed = subprocess.run(
-            [sys.executable, str(path)],
+        process = subprocess.Popen(
+            [sys.executable, "-u", str(path)],
             cwd=str(cwd),
             env=merged_env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_sec,
-            check=False,
+            bufsize=1,
         )
+
+        stdout_chunks: list[str] = []
+        stderr_chunks: list[str] = []
+
+        def _consume_stream(
+            stream_name: Literal["stdout", "stderr"],
+            sink: list[str],
+        ) -> None:
+            stream = process.stdout if stream_name == "stdout" else process.stderr
+            if stream is None:
+                return
+            for line in iter(stream.readline, ""):
+                sink.append(line)
+                if output_callback is not None:
+                    output_callback(stream_name, line.rstrip("\n"))
+            stream.close()
+
+        stdout_thread = threading.Thread(
+            target=_consume_stream,
+            args=("stdout", stdout_chunks),
+            daemon=True,
+        )
+        stderr_thread = threading.Thread(
+            target=_consume_stream,
+            args=("stderr", stderr_chunks),
+            daemon=True,
+        )
+        stdout_thread.start()
+        stderr_thread.start()
+
+        timed_out = False
+        exit_code: int
+        try:
+            process.wait(timeout=timeout_sec)
+            exit_code = int(process.returncode or 0)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            process.kill()
+            exit_code = -9
+            if output_callback is not None:
+                output_callback(
+                    "stderr",
+                    f"Timed out after {timeout_sec} seconds.",
+                )
+        finally:
+            stdout_thread.join(timeout=1.0)
+            stderr_thread.join(timeout=1.0)
+
+        stdout_text = "".join(stdout_chunks)
+        stderr_text = "".join(stderr_chunks)
+        if timed_out:
+            stderr_text = f"{stderr_text}\nTimed out after {timeout_sec} seconds."
+
         return {
-            "exit_code": completed.returncode,
-            "stdout": completed.stdout,
-            "stderr": completed.stderr,
-            "timed_out": False,
-        }
-    except subprocess.TimeoutExpired as exc:
-        return {
-            "exit_code": -9,
-            "stdout": exc.stdout or "",
-            "stderr": (exc.stderr or "") + f"\nTimed out after {timeout_sec} seconds.",
-            "timed_out": True,
+            "exit_code": exit_code,
+            "stdout": stdout_text,
+            "stderr": stderr_text,
+            "timed_out": timed_out,
         }
     finally:
         heartbeat_stop.set()
