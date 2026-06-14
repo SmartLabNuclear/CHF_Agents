@@ -66,11 +66,14 @@ class ExecutionAgent:
             return True
 
         if stage == StageName.EXECUTE_TRAIN:
-            keywords = ("epoch", "rmse", "trial", "best", "nll", "loss")
-            return any(keyword in lowered for keyword in keywords)
+            return any(
+                keyword in lowered for keyword in ("epoch", "rmse", "trial", "best", "nll", "loss")
+            )
         if stage == StageName.EXECUTE_EVAL:
-            keywords = ("rmse", "mae", "mape", "rmspe", "coverage", "saved")
-            return any(keyword in lowered for keyword in keywords)
+            return any(
+                keyword in lowered
+                for keyword in ("rmse", "mae", "r2", "mape", "rmspe", "coverage", "saved")
+            )
 
         return True
 
@@ -85,9 +88,7 @@ class ExecutionAgent:
     ) -> ExecutionResult:
         """Run one generated script and return status with artifact checks."""
         script_path = (self.project_root / script_filename).resolve()
-        self._emit(
-            f"{stage.value}: attempt {attempt} started, executing {script_filename}"
-        )
+        self._emit(f"{stage.value}: attempt {attempt} started, executing {script_filename}")
 
         def _on_process_output(stream_name: Literal["stdout", "stderr"], line: str) -> None:
             if self._should_emit_process_line(stage, stream_name, line):

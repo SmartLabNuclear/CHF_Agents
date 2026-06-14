@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 from enum import Enum
 from json import JSONDecodeError
@@ -98,7 +99,7 @@ class HumanTaskSpec(BaseModel):
         return stripped
 
     @model_validator(mode="after")
-    def _validate_distinct_columns(self) -> "HumanTaskSpec":
+    def _validate_distinct_columns(self) -> HumanTaskSpec:
         if self.output in set(self.input):
             raise ValueError("output must not also be listed in input.")
         return self
@@ -228,6 +229,120 @@ class UsageSummary(BaseModel):
         self.total_tokens += int(getattr(usage, "total_tokens", 0) or 0)
 
 
+class TrainingArtifactsSummary(BaseModel):
+    """Compact parsed training-summary payload used for validation/reporting."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ok: bool
+    training_runtime_sec: float | None = None
+    prediction_runtime_sec: float | None = None
+    total_runtime_sec: float | None = None
+    success: bool = False
+    message: str = ""
+
+    @staticmethod
+    def _is_finite_number(value: Any) -> bool:
+        try:
+            return math.isfinite(float(value))
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _coerce_float(value: Any) -> float | None:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def from_training_dict(cls, payload: dict[str, Any]) -> TrainingArtifactsSummary:
+        """Build a summary from a raw training_summary dictionary."""
+        training_runtime_sec = payload.get("training_runtime_sec")
+        prediction_runtime_sec = payload.get("prediction_runtime_sec")
+        total_runtime_sec = payload.get("total_runtime_sec")
+
+        finite_required = all(
+            cls._is_finite_number(candidate)
+            for candidate in [training_runtime_sec, prediction_runtime_sec, total_runtime_sec]
+        )
+
+        success = bool(finite_required)
+        message = (
+            "training summary looks valid"
+            if success
+            else "training summary missing required runtime fields"
+        )
+        return cls(
+            ok=True,
+            training_runtime_sec=cls._coerce_float(training_runtime_sec)
+            if cls._is_finite_number(training_runtime_sec)
+            else None,
+            prediction_runtime_sec=(
+                cls._coerce_float(prediction_runtime_sec)
+                if cls._is_finite_number(prediction_runtime_sec)
+                else None
+            ),
+            total_runtime_sec=cls._coerce_float(total_runtime_sec)
+            if cls._is_finite_number(total_runtime_sec)
+            else None,
+            success=success,
+            message=message,
+        )
+
+
+class MetricsQuickSummary(BaseModel):
+    """Compact parsed metrics payload used for validation/reporting."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ok: bool
+    rmse: float | None = None
+    mae: float | None = None
+    r2: float | None = None
+    success: bool = False
+    message: str = ""
+
+    @staticmethod
+    def _is_finite_number(value: Any) -> bool:
+        try:
+            return math.isfinite(float(value))
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _coerce_float(value: Any) -> float | None:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def from_metrics_dict(cls, payload: dict[str, Any]) -> MetricsQuickSummary:
+        """Build a summary from a raw metrics dictionary."""
+        metrics_payload: dict[str, Any] = payload
+        nested_metrics = payload.get("metrics")
+        if isinstance(nested_metrics, dict):
+            metrics_payload = nested_metrics
+
+        rmse = metrics_payload.get("rmse")
+        mae = metrics_payload.get("mae")
+        r2 = metrics_payload.get("r2")
+
+        finite_required = all(cls._is_finite_number(candidate) for candidate in [rmse, mae, r2])
+
+        success = bool(finite_required)
+        message = "metrics look valid" if success else "metrics missing required rmse/mae/r2"
+        return cls(
+            ok=True,
+            rmse=cls._coerce_float(rmse) if cls._is_finite_number(rmse) else None,
+            mae=cls._coerce_float(mae) if cls._is_finite_number(mae) else None,
+            r2=cls._coerce_float(r2) if cls._is_finite_number(r2) else None,
+            success=success,
+            message=message,
+        )
+
+
 class RunState(BaseModel):
     """Persisted run state for resume and reporting."""
 
@@ -245,7 +360,7 @@ class RunState(BaseModel):
     checkpoints_dir: str
     started_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
-    max_attempts: int = 5
+    max_attempts: int = 1
     stage_order: list[StageName] = Field(default_factory=lambda: list(STAGE_ORDER))
     stage_statuses: dict[str, StageRuntimeRecord] = Field(default_factory=dict)
     scripts: dict[str, ScriptRecord] = Field(default_factory=dict)
@@ -258,7 +373,7 @@ class RunState(BaseModel):
     notes: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def _ensure_stage_statuses(self) -> "RunState":
+    def _ensure_stage_statuses(self) -> RunState:
         for stage in self.stage_order:
             key = stage.value
             if key not in self.stage_statuses:

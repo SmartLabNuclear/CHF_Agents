@@ -9,10 +9,19 @@ from pathlib import Path
 
 from .schemas import HumanTaskSpec, parse_human_task_spec_json
 from .supervisor import find_latest_state_file, run_supervisor_sync
+from .tools import parse_metrics, parse_training_summary
 
 
 def _default_project_root() -> Path:
     return Path(__file__).resolve().parents[1]
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    """Parse a boolean environment flag with a fallback default."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -34,7 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-attempts",
         type=int,
-        default=5,
+        default=1,
         help="Max repair attempts per execution stage.",
     )
     parser.add_argument(
@@ -67,6 +76,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to a JSON file with strict task specification.",
     )
+    scale_y_default = _env_flag("CHF_SCALE_Y", False)
+    scale_y_group = parser.add_mutually_exclusive_group()
+    scale_y_group.add_argument(
+        "--scale-y",
+        dest="scale_y",
+        action="store_true",
+        default=scale_y_default,
+        help="Scale the target y during training (also configurable via CHF_SCALE_Y).",
+    )
+    scale_y_group.add_argument(
+        "--no-scale-y",
+        dest="scale_y",
+        action="store_false",
+        help="Disable target scaling during training.",
+    )
     return parser
 
 
@@ -94,6 +118,7 @@ def main() -> None:
         script_timeout_sec=int(args.script_timeout_sec),
         resume_state_path=resume_state.resolve() if resume_state else None,
         human_task_spec=task_spec,
+        scale_y=bool(args.scale_y),
     )
 
     summary = {
@@ -101,16 +126,29 @@ def main() -> None:
         "run_dir": state.run_dir,
         "report_path": str(Path(state.run_dir) / "report.json"),
         "stage_statuses": {
-            name: record.status.value
-            for name, record in state.stage_statuses.items()
+            name: record.status.value for name, record in state.stage_statuses.items()
         },
         "token_usage": state.token_usage.model_dump(),
-        "human_task_spec": (
-            state.human_task_spec.model_dump()
-            if state.human_task_spec
-            else None
-        ),
+        "human_task_spec": (state.human_task_spec.model_dump() if state.human_task_spec else None),
+        "scale_y": bool(args.scale_y),
     }
+    training_summary = parse_training_summary(
+        Path(state.run_dir) / "artifacts" / "training_summary.json"
+    )
+    if training_summary.ok:
+        summary["training_summary"] = {
+            "training_runtime_sec": training_summary.training_runtime_sec,
+            "prediction_runtime_sec": training_summary.prediction_runtime_sec,
+            "total_runtime_sec": training_summary.total_runtime_sec,
+        }
+
+    metrics_summary = parse_metrics(Path(state.run_dir) / "metrics.json")
+    if metrics_summary.ok:
+        summary["metrics_summary"] = {
+            "rmse": metrics_summary.rmse,
+            "mae": metrics_summary.mae,
+            "r2": metrics_summary.r2,
+        }
     print(json.dumps(summary, indent=2))
 
 

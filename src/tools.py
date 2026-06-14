@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import os
 import subprocess
 import sys
@@ -14,7 +15,12 @@ from typing import Any, Callable, Literal
 
 from agents import function_tool
 
-from .schemas import CsvSummary, TARGET_COLUMN_CANDIDATES
+from .schemas import (
+    TARGET_COLUMN_CANDIDATES,
+    CsvSummary,
+    MetricsQuickSummary,
+    TrainingArtifactsSummary,
+)
 
 
 class PathGuardError(ValueError):
@@ -147,10 +153,7 @@ def summarize_csv(path: Path) -> CsvSummary:
     if row_count == 0:
         missingness = {column: 0.0 for column in columns}
     else:
-        missingness = {
-            column: missing_counts[column] / float(row_count)
-            for column in columns
-        }
+        missingness = {column: missing_counts[column] / float(row_count) for column in columns}
 
     normalized_candidates = {_normalize_column_name(item) for item in TARGET_COLUMN_CANDIDATES}
     suggested_target_column: str | None = None
@@ -287,6 +290,46 @@ def artifact_exists(paths: list[Path]) -> tuple[bool, list[str]]:
     return len(missing) == 0, missing
 
 
+def parse_training_summary(path: Path) -> TrainingArtifactsSummary:
+    """Parse training_summary.json into a compact success summary."""
+    if not path.exists():
+        return TrainingArtifactsSummary(
+            ok=False,
+            success=False,
+            message=f"Training summary missing: {path}",
+        )
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return TrainingArtifactsSummary(ok=False, success=False, message=f"Invalid JSON: {exc}")
+
+    if not isinstance(payload, dict):
+        return TrainingArtifactsSummary(
+            ok=False,
+            success=False,
+            message="training_summary.json is not an object",
+        )
+
+    return TrainingArtifactsSummary.from_training_dict(payload)
+
+
+def parse_metrics(path: Path) -> MetricsQuickSummary:
+    """Parse metrics.json into a compact success summary."""
+    if not path.exists():
+        return MetricsQuickSummary(ok=False, success=False, message=f"Metrics file missing: {path}")
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return MetricsQuickSummary(ok=False, success=False, message=f"Invalid JSON: {exc}")
+
+    if not isinstance(payload, dict):
+        return MetricsQuickSummary(ok=False, success=False, message="metrics.json is not an object")
+
+    return MetricsQuickSummary.from_metrics_dict(payload)
+
+
 @dataclass
 class Toolset:
     """Container for direct-call tools and SDK function tools."""
@@ -360,9 +403,7 @@ def build_toolset(
             env = {}
             for item in env_items:
                 if "=" not in item:
-                    raise ValueError(
-                        "Each env_items entry must have KEY=VALUE format."
-                    )
+                    raise ValueError("Each env_items entry must have KEY=VALUE format.")
                 key, value = item.split("=", 1)
                 env[key] = value
         return run_python_script(resolved_path, resolved_cwd, env=env, timeout_sec=timeout_sec)

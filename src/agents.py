@@ -9,7 +9,14 @@ from typing import Any
 
 from agents import Agent
 
-from .schemas import GeneratedScript, PatchedScript, RunState, RuntimePaths, StageName, SupervisorDecision
+from .schemas import (
+    GeneratedScript,
+    PatchedScript,
+    RunState,
+    RuntimePaths,
+    StageName,
+    SupervisorDecision,
+)
 
 
 @dataclass
@@ -70,10 +77,7 @@ def build_supervisor_decision_prompt(
     repair_stage: StageName | None,
 ) -> str:
     """Build the supervisor prompt for next-action selection."""
-    statuses = {
-        stage: record.model_dump()
-        for stage, record in state.stage_statuses.items()
-    }
+    statuses = {stage: record.model_dump() for stage, record in state.stage_statuses.items()}
     human_task_spec = (
         json.dumps(state.human_task_spec.model_dump(), indent=2)
         if state.human_task_spec
@@ -151,8 +155,14 @@ def build_model_generation_prompt(
         "2) Include Gaussian NLL loss helper and uncertainty-safe utilities.\n"
         "3) Include deterministic seeding utility.\n"
         "4) Support activations: relu, gelu, elu, silu, tanh.\n"
-        "5) Keep script importable by train/eval scripts.\n"
-        "6) Include __main__ behavior that prints a short self-check summary.\n\n"
+        "5) MUST define a top-level factory function exactly named build_model(...) that returns "
+        "a torch.nn.Module for regression with uncertainty output.\n"
+        "6) build_model(...) must accept this direct-call signature used by train scripts: "
+        "build_model(input_dim, hidden_layers=..., hidden_units=..., dropout=..., activation=...). "
+        "It may internally map these args into dataclass/config objects.\n"
+        "7) Also provide create_regression_model = build_model for compatibility.\n"
+        "8) Keep script importable by train/eval scripts.\n"
+        "9) Include __main__ behavior that prints a short self-check summary.\n\n"
         f"Target hint from schema stage: {target_hint}\n"
         f"Feature hint from schema stage: {feature_hint}\n"
         "Set expected_output_artifacts to an empty list for this script."
@@ -183,11 +193,13 @@ def build_training_generation_prompt(
 
     scaling_requirement = (
         "4) Human instruction says data are already normalized. "
-        "Do not apply additional normalization/standardization to features or target. "
+        "Do not apply additional normalization/standardization to features or target, regardless of CHF_SCALE_Y. "
         "Still write x_scaler.pkl and y_scaler.pkl as identity/no-op transformers "
         "or metadata wrappers for compatibility."
         if task_spec and task_spec.data_already_normalized
-        else "4) Standardize features and save x_scaler.pkl. Optionally scale target and save y_scaler.pkl."
+        else "4) Standardize features and save x_scaler.pkl. Read CHF_SCALE_Y (default '0'): "
+        "when enabled, scale the target and save y_scaler.pkl; when disabled, keep the target on its "
+        "original scale and still write y_scaler.pkl as an identity/no-op transformer or metadata wrapper."
     )
 
     strict_column_requirement = (
@@ -229,7 +241,11 @@ def build_training_generation_prompt(
         "fallback to last numeric column.\n"
         "3) Use numeric non-target columns as features by default and ignore non-numeric columns.\n"
         f"{scaling_requirement}\n"
-        "5) Import model helpers from generated/<run_id>/model.py.\n"
+        "5) Import model helpers from generated/<run_id>/model.py and instantiate models through a "
+        "compatibility wrapper that supports both build_model and create_regression_model APIs.\n"
+        "   The wrapper must try common signatures (keyword args, config dict/dataclass, positional input_dim), "
+        "and if all helper signatures are incompatible, it must fallback to an internal probabilistic MLP "
+        "instead of failing the whole run.\n"
         "6) Train deep ensemble (default M=5) with different seeds.\n"
         "7) Per-member objective must be Gaussian NLL using predicted mean/log-variance.\n"
         "8) Early stopping must use validation RMSE (or NLL) with patience and best-weight restore.\n"
@@ -239,7 +255,8 @@ def build_training_generation_prompt(
         "11) Predict on testing set and compute uncertainty decomposition: "
         "aleatoric=mean(member_var), epistemic=var(member_mean), total=aleatoric+epistemic.\n"
         "12) Save per-member checkpoints and predictions_test.csv with true/pred columns and uncertainty columns.\n"
-        "13) Save training_summary.json containing selected target/features, best hyperparameters, and runtime.\n"
+        "13) Save training_summary.json containing selected target/features, best hyperparameters, and explicit "
+        "wall-clock fields training_runtime_sec, prediction_runtime_sec, and total_runtime_sec.\n"
         "14) Keep dependencies to torch, numpy, pandas, sklearn, matplotlib, and stdlib only.\n"
         "15) Script must run as __main__ with no CLI args required.\n"
         f"{strict_column_requirement}\n"
@@ -272,9 +289,9 @@ def build_evaluation_generation_prompt(
         "- expected_output_artifacts must include all required output files listed below.\n\n"
         "Script requirements:\n"
         "1) Load predictions_test.csv from run dir and testing CSV for feature inspection.\n"
-        "2) Compute RMSE, MAE, MAPE, RMSPE on testing data.\n"
+        "2) Compute RMSE, MAE, R2, MAPE, RMSPE on testing data.\n"
         "3) Compute percent-within ±20% and ±30% bands (coverage).\n"
-        "4) Save metrics.json under run dir.\n"
+        "4) Save metrics.json under run dir and ensure it includes at least rmse, mae, and r2.\n"
         "5) Create parity plot y_true vs y_pred with uncertainty visualization "
         "(error bars or confidence shading) and save parity.png.\n"
         "6) Create ratio plots y_pred/y_true versus each available numeric feature and save files under plots/.\n"
@@ -307,8 +324,15 @@ def build_tuning_prompt(
         "4) Preserve training progress logging (including periodic RMSE prints) when patching train scripts.\n"
         "5) For train scripts, preserve or add NaN/Inf safety guards (logvar clamp, finite checks, "
         "NaN-safe RMSE handling, and non-fatal failed-trial handling).\n"
-        "6) Prefer minimal, reliable fixes.\n"
-        "7) Do not return markdown fences.\n\n"
+        "6) Preserve CHF_SCALE_Y behavior: when enabled scale the target, when disabled keep the target on "
+        "original scale, and always write y_scaler.pkl for compatibility.\n"
+        "7) Preserve reviewer-required reporting fields: training_summary.json must include "
+        "training_runtime_sec/prediction_runtime_sec/total_runtime_sec and metrics.json must include rmse/mae/r2.\n"
+        "8) For train scripts, preserve model-constructor compatibility: support both build_model and "
+        "create_regression_model helper APIs and keep an internal fallback model path so constructor "
+        "signature mismatches do not cause all trials to fail.\n"
+        "9) Prefer minimal, reliable fixes.\n"
+        "10) Do not return markdown fences.\n\n"
         f"Current script:\n{script_content}\n\n"
         f"Captured stdout:\n{stdout_text}\n\n"
         f"Captured stderr:\n{stderr_text}"

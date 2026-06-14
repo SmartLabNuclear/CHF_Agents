@@ -36,7 +36,7 @@ from .schemas import (
     SupervisorDecision,
     utc_now_iso,
 )
-from .tools import summarize_csv, write_text
+from .tools import parse_metrics, parse_training_summary, summarize_csv, write_text
 
 
 class SupervisorOrchestrator:
@@ -46,10 +46,11 @@ class SupervisorOrchestrator:
         self,
         project_root: Path,
         model: str,
-        max_attempts: int = 5,
+        max_attempts: int = 1,
         script_timeout_sec: int = 3600,
         resume_state_path: Path | None = None,
         human_task_spec: HumanTaskSpec | None = None,
+        scale_y: bool = False,
     ) -> None:
         self.project_root = project_root.resolve()
         self.model = model
@@ -57,6 +58,7 @@ class SupervisorOrchestrator:
         self.script_timeout_sec = script_timeout_sec
         self.resume_state_path = resume_state_path.resolve() if resume_state_path else None
         self.human_task_spec = human_task_spec
+        self.scale_y = scale_y
 
         self._event_index = 0
         self._repair_stage: StageName | None = None
@@ -83,9 +85,7 @@ class SupervisorOrchestrator:
             heartbeat_interval_sec=30,
         )
         if self.resume_state_path is not None:
-            self._emit_progress(
-                f"Resuming run {self._state.run_id} from {self.resume_state_path}"
-            )
+            self._emit_progress(f"Resuming run {self._state.run_id} from {self.resume_state_path}")
         else:
             self._emit_progress(
                 f"Initialized run {self._state.run_id} at {self._runtime_paths.run_dir}"
@@ -341,13 +341,9 @@ class SupervisorOrchestrator:
         self._state.total_runtime_sec = time.perf_counter() - self._run_wall_clock_start
         self._persist_state()
         if success:
-            self._emit_progress(
-                f"Stage {stage.value} completed in {elapsed:.1f}s"
-            )
+            self._emit_progress(f"Stage {stage.value} completed in {elapsed:.1f}s")
         else:
-            self._emit_progress(
-                f"Stage {stage.value} failed after {elapsed:.1f}s: {error_message}"
-            )
+            self._emit_progress(f"Stage {stage.value} failed after {elapsed:.1f}s: {error_message}")
 
     def _script_env(self) -> dict[str, str]:
         pythonpath_existing = os.environ.get("PYTHONPATH", "")
@@ -374,9 +370,7 @@ class SupervisorOrchestrator:
             "CHF_RUN_ID": self._state.run_id,
             "CHF_RANDOM_SEED": "42",
             "CHF_HUMAN_TASK_SPEC_JSON": (
-                self._state.human_task_spec.model_dump_json()
-                if self._state.human_task_spec
-                else ""
+                self._state.human_task_spec.model_dump_json() if self._state.human_task_spec else ""
             ),
             "CHF_SKIP_FEATURE_SCALING": (
                 "1"
@@ -384,6 +378,7 @@ class SupervisorOrchestrator:
                 and self._state.human_task_spec.data_already_normalized
                 else "0"
             ),
+            "CHF_SCALE_Y": "1" if self.scale_y else "0",
             "CHF_TRAIN_LOG_INTERVAL_EPOCHS": "5",
         }
 
@@ -429,15 +424,15 @@ class SupervisorOrchestrator:
             }
 
             task_spec = self._state.human_task_spec
+            target_column: str | None
+            feature_columns: list[str]
             if task_spec:
                 target_column = self._resolve_column_name_exact(
                     task_spec.output,
                     train_summary.columns,
                 )
                 if target_column not in train_summary.numeric_columns:
-                    raise ValueError(
-                        f"Configured output column '{target_column}' must be numeric."
-                    )
+                    raise ValueError(f"Configured output column '{target_column}' must be numeric.")
 
                 feature_columns = [
                     self._resolve_column_name_exact(feature_name, train_summary.columns)
@@ -463,15 +458,15 @@ class SupervisorOrchestrator:
                     if target_column is None or column != target_column
                 ]
 
-            required_columns = [target_column, *feature_columns] if target_column else feature_columns
+            required_columns = (
+                [target_column, *feature_columns] if target_column else feature_columns
+            )
             for split_name, split_summary in (
                 ("validation", validation_summary),
                 ("testing", testing_summary),
             ):
                 missing_columns = [
-                    column
-                    for column in required_columns
-                    if column not in split_summary.columns
+                    column for column in required_columns if column not in split_summary.columns
                 ]
                 if missing_columns:
                     raise ValueError(
@@ -518,7 +513,9 @@ class SupervisorOrchestrator:
         try:
             self._emit_progress(f"Invoking coding agent for stage {stage.value}")
             if stage == StageName.GENERATE_MODEL:
-                prompt = build_model_generation_prompt(self._state, self._runtime_paths, self._state.run_id)
+                prompt = build_model_generation_prompt(
+                    self._state, self._runtime_paths, self._state.run_id
+                )
             elif stage == StageName.GENERATE_TRAIN:
                 prompt = build_training_generation_prompt(
                     self._state,
@@ -526,7 +523,9 @@ class SupervisorOrchestrator:
                     self._state.run_id,
                 )
             elif stage == StageName.GENERATE_EVAL:
-                prompt = build_evaluation_generation_prompt(self._state, self._runtime_paths, self._state.run_id)
+                prompt = build_evaluation_generation_prompt(
+                    self._state, self._runtime_paths, self._state.run_id
+                )
             else:
                 raise ValueError(f"Invalid generate stage: {stage}")
 
@@ -658,13 +657,51 @@ class SupervisorOrchestrator:
                     execution_result.model_dump(),
                 )
 
+                validation_error: str | None = None
                 if execution_result.succeeded:
-                    self._state.notes.append(
-                        f"{stage.value} succeeded on attempt {attempt}"
-                    )
+                    if stage == StageName.EXECUTE_TRAIN:
+                        training_summary = parse_training_summary(
+                            Path(self._runtime_paths.artifacts_dir) / "training_summary.json"
+                        )
+                        if not training_summary.ok or not training_summary.success:
+                            validation_error = training_summary.message
+                    elif stage == StageName.EXECUTE_EVAL:
+                        metrics_summary = parse_metrics(
+                            Path(self._runtime_paths.run_dir) / "metrics.json"
+                        )
+                        if not metrics_summary.ok or not metrics_summary.success:
+                            validation_error = metrics_summary.message
+
+                if execution_result.succeeded and validation_error is None:
+                    self._state.notes.append(f"{stage.value} succeeded on attempt {attempt}")
                     self._repair_stage = None
                     self._mark_stage_finished(stage, started, success=True)
                     return
+
+                if execution_result.succeeded and validation_error is not None:
+                    error_message = (
+                        f"Execution succeeded but outputs failed validation "
+                        f"(attempt {attempt}/{self._state.max_attempts}): {validation_error}"
+                    )
+                    record.last_error = error_message
+                    self._persist_state()
+
+                    if attempt >= self._state.max_attempts:
+                        self._repair_stage = None
+                        self._mark_stage_finished(
+                            stage, started, success=False, error_message=error_message
+                        )
+                        raise RuntimeError(error_message)
+
+                    script_record = await self._patch_script_once(
+                        stage, script_record, execution_result
+                    )
+                    self._state.scripts[generator_stage.value] = script_record
+                    self._state.notes.append(
+                        f"Patched {script_record.filename} after validation failure in {stage.value} attempt {attempt}"
+                    )
+                    self._persist_state()
+                    continue
 
                 stdout_text, stderr_text = self._execution_agent.read_logs(execution_result)
                 error_message = (
@@ -676,13 +713,17 @@ class SupervisorOrchestrator:
 
                 if attempt >= self._state.max_attempts:
                     self._repair_stage = None
-                    self._mark_stage_finished(stage, started, success=False, error_message=error_message)
+                    self._mark_stage_finished(
+                        stage, started, success=False, error_message=error_message
+                    )
                     raise RuntimeError(
                         f"{stage.value} failed after {attempt} attempts. "
                         f"Last stderr:\n{stderr_text}\nLast stdout:\n{stdout_text}"
                     )
 
-                script_record = await self._patch_script_once(stage, script_record, execution_result)
+                script_record = await self._patch_script_once(
+                    stage, script_record, execution_result
+                )
                 self._state.scripts[generator_stage.value] = script_record
                 self._state.notes.append(
                     f"Patched {script_record.filename} after {stage.value} attempt {attempt}"
@@ -706,13 +747,9 @@ class SupervisorOrchestrator:
                 "project_root": self._state.project_root,
                 "data_paths": self._state.data_paths,
                 "stage_statuses": {
-                    key: value.model_dump()
-                    for key, value in self._state.stage_statuses.items()
+                    key: value.model_dump() for key, value in self._state.stage_statuses.items()
                 },
-                "scripts": {
-                    key: value.model_dump()
-                    for key, value in self._state.scripts.items()
-                },
+                "scripts": {key: value.model_dump() for key, value in self._state.scripts.items()},
                 "selected_target_column": self._state.selected_target_column,
                 "selected_feature_columns": self._state.selected_feature_columns,
                 "human_task_spec": (
@@ -723,8 +760,19 @@ class SupervisorOrchestrator:
                 "token_usage": self._state.token_usage.model_dump(),
                 "total_runtime_sec": time.perf_counter() - self._run_wall_clock_start,
                 "paths": self._runtime_paths.model_dump(),
+                "training_summary": None,
+                "metrics_summary": None,
                 "notes": self._state.notes,
             }
+            training_summary = parse_training_summary(
+                Path(self._runtime_paths.artifacts_dir) / "training_summary.json"
+            )
+            if training_summary.ok:
+                report["training_summary"] = training_summary.model_dump()
+
+            metrics_summary = parse_metrics(Path(self._runtime_paths.run_dir) / "metrics.json")
+            if metrics_summary.ok:
+                report["metrics_summary"] = metrics_summary.model_dump()
             self.report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
             self._log_json("final_report", report)
             self._mark_stage_finished(stage, started, success=True)
@@ -772,9 +820,7 @@ class SupervisorOrchestrator:
 
         self._state.total_runtime_sec = time.perf_counter() - self._run_wall_clock_start
         self._persist_state()
-        self._emit_progress(
-            f"Pipeline run completed in {self._state.total_runtime_sec:.1f}s"
-        )
+        self._emit_progress(f"Pipeline run completed in {self._state.total_runtime_sec:.1f}s")
         return self._state
 
 
@@ -799,6 +845,7 @@ async def run_supervisor(
     script_timeout_sec: int,
     resume_state_path: Path | None,
     human_task_spec: HumanTaskSpec | None = None,
+    scale_y: bool = False,
 ) -> RunState:
     """Convenience wrapper for CLI usage."""
     orchestrator = SupervisorOrchestrator(
@@ -808,6 +855,7 @@ async def run_supervisor(
         script_timeout_sec=script_timeout_sec,
         resume_state_path=resume_state_path,
         human_task_spec=human_task_spec,
+        scale_y=scale_y,
     )
     return await orchestrator.run()
 
@@ -819,6 +867,7 @@ def run_supervisor_sync(
     script_timeout_sec: int,
     resume_state_path: Path | None,
     human_task_spec: HumanTaskSpec | None = None,
+    scale_y: bool = False,
 ) -> RunState:
     """Synchronous wrapper for script entrypoints."""
     return asyncio.run(
@@ -829,5 +878,6 @@ def run_supervisor_sync(
             script_timeout_sec=script_timeout_sec,
             resume_state_path=resume_state_path,
             human_task_spec=human_task_spec,
+            scale_y=scale_y,
         )
     )
